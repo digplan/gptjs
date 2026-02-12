@@ -1,11 +1,29 @@
 /**
  * Minimal GPT training and inference in pure JS. No dependencies.
  * Javascript port of @karpathy's Python implementation.
+ *
+ * OVERVIEW:
+ * This script implements a mini GPT (Generative Pre-trained Transformer) from scratch.
+ * It trains a character-level language model on text from input.txt: given a sequence
+ * of characters, it learns to predict the next character. Uses no ML libraries -
+ * implements its own autograd (automatic differentiation) and transformer blocks.
+ *
+ * ARCHITECTURE:
+ * - Character-level tokenizer (vocab = unique chars in data + <BOS>)
+ * - Embedding layer (token + position embeddings)
+ * - Transformer blocks: multi-head self-attention + MLP (Squared ReLU)
+ * - RMSNorm instead of LayerNorm
+ * - Causal masking via keys/values accumulated from past positions only
  */
 
-const fs = require('fs');
+import fs from 'fs';
 
-// Seeded PRNG
+// -----------------------------------------------------------------------------
+// RANDOM NUMBER UTILITIES
+// Reproducible random numbers for weight init and sampling.
+// Linear Congruential Generator (LCG): same seed -> same sequence.
+// -----------------------------------------------------------------------------
+
 function createRandom(seed) {
   return function () {
     seed = (seed * 1103515245 + 12345) & 0x7fffffff;
@@ -14,6 +32,7 @@ function createRandom(seed) {
 }
 const random = createRandom(42);
 
+/** Box-Muller transform: convert uniform [0,1] to Gaussian N(mean, std^2). */
 function gauss(mean, std) {
   const u1 = random();
   const u2 = random();
@@ -21,6 +40,7 @@ function gauss(mean, std) {
   return mean + z * std;
 }
 
+/** Fisher-Yates shuffle in-place. Uses our seeded PRNG for reproducibility. */
 function shuffle(arr) {
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(random() * (i + 1));
@@ -28,6 +48,7 @@ function shuffle(arr) {
   }
 }
 
+/** Sample index i with probability proportional to weights[i]. Used for temperature sampling. */
 function weightedChoice(weights) {
   const sum = weights.reduce((a, b) => a + b, 0);
   let r = random() * sum;
@@ -38,7 +59,10 @@ function weightedChoice(weights) {
   return weights.length - 1;
 }
 
-// Data
+// -----------------------------------------------------------------------------
+// DATA LOADING & SPLIT
+// Reads input.txt; each line is one document (e.g. one name). 90% train, 10% val.
+// -----------------------------------------------------------------------------
 const content = fs.readFileSync('input.txt', 'utf8').trim();
 const allDocs = content.split('\n').filter((l) => l.trim());
 shuffle(allDocs);
@@ -47,7 +71,11 @@ const docs = allDocs.slice(0, split);
 const valDocs = allDocs.slice(split);
 console.log(`num docs: ${docs.length} train, ${valDocs.length} val`);
 
-// Tokenizer
+// -----------------------------------------------------------------------------
+// TOKENIZER (character-level)
+// Vocab = {<BOS>, a, b, ..., z, ...} - all unique chars in training data.
+// <BOS> = begin-of-sequence token, used to start generation and wrap documents.
+// -----------------------------------------------------------------------------
 const chars = ['<BOS>', ...[...new Set([...docs.join('')])].sort()];
 const vocabSize = chars.length;
 const stoi = Object.fromEntries(chars.map((ch, i) => [ch, i]));
@@ -55,14 +83,19 @@ const itos = Object.fromEntries(chars.map((ch, i) => [i, ch]));
 const BOS = stoi['<BOS>'];
 console.log(`vocab size: ${vocabSize}`);
 
-// Autograd
+// -----------------------------------------------------------------------------
+// AUTOGRAD: Value class for automatic differentiation
+// Each Value holds a scalar, its gradient, and a _backward function. Operations
+// (add, mul, etc.) build a DAG; backward() traverses it in reverse topological
+// order to accumulate gradients via the chain rule.
+// -----------------------------------------------------------------------------
 class Value {
   constructor(data, children = [], op = '') {
-    this.data = data;
-    this.grad = 0;
-    this._backward = () => {};
-    this._prev = children;
-    this._op = op;
+    this.data = data;       // scalar value
+    this.grad = 0;         // gradient w.r.t. loss (accumulated during backward)
+    this._backward = () => {}; // chain-rule contribution for this node
+    this._prev = children; // inputs to this computation
+    this._op = op;         // operation name (for debugging)
   }
 
   add(other) {
@@ -128,6 +161,7 @@ class Value {
     return this.mul(o.pow(-1));
   }
 
+  /** Run backward pass: topological sort, then apply _backward in reverse order. */
   backward() {
     const topo = [];
     const visited = new Set();
@@ -144,13 +178,18 @@ class Value {
   }
 }
 
-// Init params
+// -----------------------------------------------------------------------------
+// MODEL HYPERPARAMETERS
+// nEmbd: embedding dimension. nHead: attention heads. nLayer: transformer blocks.
+// blockSize: max context length (chars). headDim = nEmbd/nHead.
+// -----------------------------------------------------------------------------
 const nEmbd = 16;
 const nHead = 4;
 const nLayer = 1;
 const blockSize = 8;
 const headDim = nEmbd / nHead;
 
+/** Create nout x nin matrix of Value objects, initialized with Gaussian(0, std). */
 function matrix(nout, nin, std = 0.02) {
   const m = [];
   for (let i = 0; i < nout; i++) {
@@ -161,6 +200,13 @@ function matrix(nout, nin, std = 0.02) {
   return m;
 }
 
+// -----------------------------------------------------------------------------
+// PARAMETER STORAGE (stateDict)
+// wte: token embeddings [vocab x nEmbd]. wpe: position embeddings [blockSize x nEmbd].
+// lm_head: output projection to vocab logits [vocab x nEmbd].
+// Per layer: attn_wq, attn_wk, attn_wv (Q,K,V), attn_wo (output proj),
+// mlp_fc1, mlp_fc2 (expansion 4x, then project back). std=0 for output projections.
+// -----------------------------------------------------------------------------
 const stateDict = {
   wte: matrix(vocabSize, nEmbd),
   wpe: matrix(blockSize, nEmbd),
@@ -181,11 +227,16 @@ Object.values(stateDict).forEach((mat) => {
 });
 console.log(`num params: ${params.length}`);
 
-// Model
+// -----------------------------------------------------------------------------
+// MODEL PRIMITIVES
+// -----------------------------------------------------------------------------
+
+/** Linear layer: out = x @ w^T. x is vector, w is [nout x nin] matrix. */
 function linear(x, w) {
   return w.map((wo) => wo.reduce((s, wi, j) => s.add(wi.mul(x[j])), new Value(0)));
 }
 
+/** Softmax with numerical stability: subtract max before exp to avoid overflow. */
 function softmax(logits) {
   const maxVal = Math.max(...logits.map((v) => v.data));
   const exps = logits.map((v) => v.sub(maxVal).exp());
@@ -193,31 +244,42 @@ function softmax(logits) {
   return exps.map((e) => e.div(total));
 }
 
+/** RMSNorm: scale each element by 1/sqrt(mean(x^2) + eps). Pre-norm style. */
 function rmsnorm(x) {
   const ms = x.reduce((s, xi) => s.add(xi.mul(xi)), new Value(0)).div(x.length);
   const scale = ms.add(1e-5).pow(-0.5);
   return x.map((xi) => xi.mul(scale));
 }
 
+/**
+ * Single forward step: process one token at position posId.
+ * Keys/values are CACHE arrays: append current (k,v) for causal attention.
+ * Each layer only attends to past positions via keys[li][0..posId], values[li][0..posId].
+ * Returns logits over vocab for next-token prediction.
+ */
 function gpt(tokenId, posId, keys, values) {
+  // Token + position embedding, then input norm
   let x = stateDict.wte[tokenId].map((t, i) => t.add(stateDict.wpe[posId][i]));
   x = rmsnorm(x);
 
   for (let li = 0; li < nLayer; li++) {
     const xResidual = [...x];
     x = rmsnorm(x);
+    // Q, K, V projections; append K,V to cache for causal attention
     let q = linear(x, stateDict[`layer${li}.attn_wq`]);
     let k = linear(x, stateDict[`layer${li}.attn_wk`]);
     let v = linear(x, stateDict[`layer${li}.attn_wv`]);
     keys[li].push(k);
     values[li].push(v);
 
+    // Multi-head attention: each head attends over past positions only
     const xAttn = [];
     for (let h = 0; h < nHead; h++) {
       const hs = h * headDim;
       const qH = q.slice(hs, hs + headDim);
       const kH = keys[li].map((ki) => ki.slice(hs, hs + headDim));
       const vH = values[li].map((vi) => vi.slice(hs, hs + headDim));
+      // attention scores: q @ k^T / sqrt(d_k), scaled dot-product
       const attnLogits = kH.map((_, t) =>
         qH.reduce((s, qj, j) => s.add(qj.mul(kH[t][j])), new Value(0)).div(headDim ** 0.5)
       );
@@ -230,8 +292,10 @@ function gpt(tokenId, posId, keys, values) {
       }
       xAttn.push(...headOut);
     }
+    // Attention output + residual
     x = linear(xAttn, stateDict[`layer${li}.attn_wo`]).map((a, i) => a.add(xResidual[i]));
 
+    // MLP: fc1 -> ReLU^2 (Squared ReLU) -> fc2 + residual
     const xRes2 = [...x];
     x = rmsnorm(x);
     x = linear(x, stateDict[`layer${li}.mlp_fc1`]).map((xi) => xi.relu().pow(2));
@@ -241,7 +305,11 @@ function gpt(tokenId, posId, keys, values) {
   return linear(x, stateDict.lm_head);
 }
 
-// Adam
+// -----------------------------------------------------------------------------
+// ADAM OPTIMIZER
+// m,v = first/second moment estimates. Bias correction for early steps.
+// Learning rate decays linearly over steps (1 -> 0).
+// -----------------------------------------------------------------------------
 const lr = 1e-2;
 const beta1 = 0.9;
 const beta2 = 0.95;
@@ -249,7 +317,12 @@ const eps = 1e-8;
 const m = params.map(() => 0);
 const v = params.map(() => 0);
 
-// Train
+// -----------------------------------------------------------------------------
+// TRAINING LOOP
+// For each step: pick a doc, tokenize with BOS wrapper, run forward for positions
+// 0..n-1 predicting next token. Loss = mean cross-entropy over positions.
+// Backward, then Adam update. Keys/values reset per document.
+// -----------------------------------------------------------------------------
 const numSteps = 500;
 for (let step = 0; step < numSteps; step++) {
   const doc = docs[step % docs.length];
@@ -265,6 +338,7 @@ for (let step = 0; step < numSteps; step++) {
 
   const losses = [];
   for (let posId = 0; posId < n; posId++) {
+    // Cross-entropy: -log P(correct_next_token)
     const tokenId = tokens[posId];
     const targetId = tokens[posId + 1];
     const logits = gpt(tokenId, posId, keys, values);
@@ -275,6 +349,7 @@ for (let step = 0; step < numSteps; step++) {
 
   loss.backward();
 
+  // Adam step with decayed lr
   const lrT = lr * (1 - step / numSteps);
   params.forEach((p, i) => {
     m[i] = beta1 * m[i] + (1 - beta1) * p.grad;
@@ -288,7 +363,11 @@ for (let step = 0; step < numSteps; step++) {
   console.log(`step ${String(step + 1).padStart(4)} / ${numSteps} | loss ${loss.data.toFixed(4)}`);
 }
 
-// Eval on validation set
+// -----------------------------------------------------------------------------
+// EVALUATION
+// Compute validation loss, perplexity (exp(loss)), and next-char accuracy.
+// No gradients needed; uses .data for numeric ops.
+// -----------------------------------------------------------------------------
 let valLossSum = 0;
 let valCorrect = 0;
 let valTotal = 0;
@@ -312,7 +391,12 @@ const accuracy = (valCorrect / valTotal * 100).toFixed(1);
 console.log(`\n--- eval ---\nval loss: ${valLoss.toFixed(4)} | perplexity: ${perplexity.toFixed(2)} | accuracy: ${accuracy}%`);
 console.log('(val loss: cross-entropy on held-out names, lower better. perplexity: exp(loss), effective choices per token. accuracy: % of correct next-char predictions; random baseline ~3.7%)');
 
-// Inference
+// -----------------------------------------------------------------------------
+// INFERENCE (sampling)
+// Start with BOS, autoregressively sample next token from softmax(logits/temp).
+// Temperature < 1 sharpens distribution (more deterministic); > 1 flattens.
+// Stop on BOS or when blockSize reached.
+// -----------------------------------------------------------------------------
 const temperature = 0.6;
 console.log('\n--- inference ---');
 for (let sampleIdx = 0; sampleIdx < 20; sampleIdx++) {
