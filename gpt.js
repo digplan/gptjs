@@ -83,6 +83,9 @@ const itos = Object.fromEntries(chars.map((ch, i) => [i, ch]));
 const BOS = stoi['<BOS>'];
 console.log(`vocab size: ${vocabSize}`);
 
+/** Wrap a document into BOS-delimited token ids. */
+export const tokenize = (doc) => [BOS, ...[...doc].map((ch) => stoi[ch]), BOS];
+
 // -----------------------------------------------------------------------------
 // AUTOGRAD: Value class for automatic differentiation
 // Each Value holds a scalar, its gradient, and a _backward function. Operations
@@ -188,6 +191,9 @@ const nHead = 4;
 const nLayer = 1;
 const blockSize = 8;
 const headDim = nEmbd / nHead;
+
+/** Fresh (empty) per-layer KV caches for one forward pass. */
+export const emptyCache = () => Array.from({ length: nLayer }, () => []);
 
 /** Create nout x nin matrix of Value objects, initialized with Gaussian(0, std). */
 function matrix(nout, nin, std = 0.02) {
@@ -326,15 +332,11 @@ const v = params.map(() => 0);
 const numSteps = 500;
 for (let step = 0; step < numSteps; step++) {
   const doc = docs[step % docs.length];
-  const tokens = [BOS, ...[...doc].map((ch) => stoi[ch]), BOS];
+  const tokens = tokenize(doc);
   const n = Math.min(blockSize, tokens.length - 1);
 
-  const keys = Array(nLayer)
-    .fill()
-    .map(() => []);
-  const values = Array(nLayer)
-    .fill()
-    .map(() => []);
+  const keys = emptyCache();
+  const values = emptyCache();
 
   const losses = [];
   for (let posId = 0; posId < n; posId++) {
@@ -372,10 +374,10 @@ let valLossSum = 0;
 let valCorrect = 0;
 let valTotal = 0;
 for (const doc of valDocs.slice(0, 500)) {
-  const tokens = [BOS, ...[...doc].map((ch) => stoi[ch]), BOS];
+  const tokens = tokenize(doc);
   const n = Math.min(blockSize, tokens.length - 1);
-  const keys = Array(nLayer).fill().map(() => []);
-  const values = Array(nLayer).fill().map(() => []);
+  const keys = emptyCache();
+  const values = emptyCache();
   for (let posId = 0; posId < n; posId++) {
     const logits = gpt(tokens[posId], posId, keys, values);
     const probs = softmax(logits);
@@ -400,12 +402,8 @@ console.log('(val loss: cross-entropy on held-out names, lower better. perplexit
 const temperature = 0.6;
 console.log('\n--- inference ---');
 for (let sampleIdx = 0; sampleIdx < 20; sampleIdx++) {
-  const keys = Array(nLayer)
-    .fill()
-    .map(() => []);
-  const values = Array(nLayer)
-    .fill()
-    .map(() => []);
+  const keys = emptyCache();
+  const values = emptyCache();
   let tokenId = BOS;
   process.stdout.write(`sample ${sampleIdx + 1}: `);
   for (let posId = 0; posId < blockSize; posId++) {
